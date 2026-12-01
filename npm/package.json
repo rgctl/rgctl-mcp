@@ -23,7 +23,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "test": "node --test"
   },
   "optionalDependencies": {
     "@rgctl/mcp-linux-x64-gnu": "0.1.0",

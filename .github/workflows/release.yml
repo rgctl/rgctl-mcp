@@ -1,10 +1,18 @@
-# Build release binaries for Linux, macOS, and Windows, generate SHA256SUMS and
-# npm platform packages, and publish a GitHub Release (+ optional npm publish).
-# Modeled on ../rbuilder/.github/workflows/release.yml.
+# Build release binaries for Linux, macOS (Apple Silicon + Intel), and Windows,
+# publish a GitHub Release with archives + SHA256SUMS.txt, and stage `@rgctl/mcp`
+# plus all 8 platform packages (`@rgctl/mcp-*`) on npm via `npm stage publish`.
+#
+# Mirrors ../rbuilder/.github/workflows/release.yml:
+#   - push to main      — when Cargo.toml version vX.Y.Z has no tag yet, creates tag vX.Y.Z,
+#                         builds all 8 targets, publishes GitHub Release, and stages on npm.
+#   - push tag v*       — direct tag push (skips if GitHub Release already exists).
+#   - workflow_dispatch — rebuild/republish for an existing tag, draft release, or skip npm.
 name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -13,19 +21,25 @@ on:
         description: Release tag (e.g. v0.1.0). Defaults to Cargo.toml version.
         required: false
         type: string
+      ref:
+        description: Git ref to build when not triggered by a tag push
+        required: false
+        default: main
+        type: string
       draft:
-        description: Publish as draft release
+        description: Publish as draft GitHub Release (skips npm publish)
         required: false
         default: false
         type: boolean
-      publish_npm:
-        description: Publish @rgctl/mcp and platform packages to npm (requires NPM_TOKEN secret)
+      skip_npm:
+        description: Skip publishing to npm
         required: false
         default: false
         type: boolean
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -36,45 +50,87 @@ env:
 
 jobs:
   prepare:
-    name: Resolve release metadata
+    name: Check release tag
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      should_release: ${{ steps.check.outputs.should_release }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      checkout_ref: ${{ steps.check.outputs.checkout_ref }}
     steps:
-      - uses: actions/checkout@v4
-      - id: meta
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'push' && github.ref || (inputs.tag != '' && inputs.tag || inputs.ref) }}
+
+      - name: Resolve version and tag if needed
+        id: check
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           CARGO_VERSION="$(python3 -c 'import re,pathlib; print(re.search(r"(?m)^version = \"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()).group(1))')"
+
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+            TAG="v${CARGO_VERSION}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists; skipping release build on main push."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+              echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+              echo "checkout_ref=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "New Cargo.toml version ${CARGO_VERSION} detected on main; creating and pushing tag ${TAG}."
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "${TAG}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "version=${CARGO_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if [[ "${{ github.event_name }}" == "push" ]]; then
+            # Avoid duplicate run if this tag was just created by the main-branch push job above.
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
-          elif [[ -n "${{ inputs.tag }}" ]]; then
-            VERSION="${{ inputs.tag }}"
-            VERSION="${VERSION#v}"
-            TAG="v${VERSION}"
-          else
+            if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "Release ${TAG} already exists; skipping."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "checkout_ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # workflow_dispatch
+          RAW_TAG="${{ inputs.tag }}"
+          if [[ -z "${RAW_TAG}" ]]; then
             VERSION="${CARGO_VERSION}"
             TAG="v${VERSION}"
+          else
+            VERSION="${RAW_TAG#v}"
+            TAG="v${VERSION}"
           fi
-          if [[ "${VERSION}" != "${CARGO_VERSION}" ]]; then
-            echo "error: tag version ${VERSION} does not match Cargo.toml ${CARGO_VERSION}" >&2
-            exit 1
-          fi
-          NPM_VERSION="$(node -p "require('./npm/package.json').version")"
-          if [[ "${VERSION}" != "${NPM_VERSION}" ]]; then
-            echo "error: tag version ${VERSION} does not match npm/package.json ${NPM_VERSION}" >&2
-            exit 1
-          fi
+          REF="${{ inputs.tag != '' && inputs.tag || inputs.ref }}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=${REF}" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.target }}
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -114,11 +170,18 @@ jobs:
             archive: zip
             bin: rgctl-mcp.exe
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: swatinem/rust-cache@v2
+
+      - name: Cache cargo
+        uses: swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
 
@@ -129,6 +192,10 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} --bin rgctl-mcp
 
+      - name: Verify release binary
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+
       - name: Package tar.gz
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -138,6 +205,7 @@ jobs:
           STAGE="dist/stage"
           mkdir -p "$STAGE" "dist/binaries/${{ matrix.target }}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/${{ matrix.bin }}"
+          chmod +x "$STAGE/${{ matrix.bin }}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/binaries/${{ matrix.target }}/${{ matrix.bin }}"
           cp LICENSE README.md "$STAGE/"
           tar -czf "dist/rgctl-mcp-${VERSION}-${{ matrix.target }}.tar.gz" -C "$STAGE" .
@@ -156,64 +224,170 @@ jobs:
           Copy-Item LICENSE, README.md "dist/stage/"
           Compress-Archive -Path "dist/stage/*" -DestinationPath "dist/rgctl-mcp-$version-$target.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: |
             dist/rgctl-mcp-*
             dist/binaries/${{ matrix.target }}/*
+          if-no-files-found: error
 
-  publish:
-    name: Publish GitHub Release & npm
+  release:
+    name: Publish GitHub Release & Stage npm
     needs: [prepare, build]
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
-          node-version: "20"
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
-      - uses: actions/download-artifact@v4
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and npm platform packages
+      - name: Write SHA256SUMS.txt
+        shell: bash
         run: |
           set -euo pipefail
-          (cd dist && sha256sum rgctl-mcp-* > SHA256SUMS)
-          node scripts/build-npm-platform-pkgs.mjs --dist dist --out npm-dist
+          cd dist
+          : > SHA256SUMS.txt
+          for f in rgctl-mcp-*.tar.gz rgctl-mcp-*.zip; do
+            [[ -f "$f" ]] || continue
+            shasum -a 256 "$f" >> SHA256SUMS.txt
+          done
+          if [[ ! -s SHA256SUMS.txt ]]; then
+            echo "error: SHA256SUMS.txt is empty" >&2
+            exit 1
+          fi
+          cat SHA256SUMS.txt
 
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve release notes
+        id: notes
+        shell: bash
         run: |
           set -euo pipefail
           TAG="${{ needs.prepare.outputs.tag }}"
-          DRAFT_FLAG=""
-          if [[ "${{ inputs.draft }}" == "true" ]]; then
-            DRAFT_FLAG="--draft"
+          NOTES="docs/releases/${TAG}.md"
+          if [[ -f "$NOTES" ]]; then
+            cp "$NOTES" release-body.md
+            echo "Using curated notes from ${NOTES}"
+          else
+            : > release-body.md
+            echo "No ${NOTES}; GitHub will generate notes only"
           fi
-          gh release create "$TAG" dist/rgctl-mcp-* dist/SHA256SUMS \
-            --title "rgctl-mcp $TAG" \
-            --generate-notes \
-            $DRAFT_FLAG \
-          || gh release upload "$TAG" dist/rgctl-mcp-* dist/SHA256SUMS --clobber
 
-      - name: Publish npm packages
-        if: >-
-          (github.event_name == 'push' || inputs.publish_npm == true) &&
-          secrets.NPM_TOKEN != ''
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: rgctl-mcp ${{ needs.prepare.outputs.tag }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          prerelease: ${{ contains(needs.prepare.outputs.tag, '-') }}
+          body_path: release-body.md
+          generate_release_notes: true
+          files: |
+            dist/rgctl-mcp-*.tar.gz
+            dist/rgctl-mcp-*.zip
+            dist/SHA256SUMS.txt
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Sync npm version and build platform packages
+        shell: bash
         run: |
           set -euo pipefail
-          for pkg in npm-dist/*; do
-            if [[ -f "$pkg/package.json" ]]; then
-              npm publish "$pkg" --access public --provenance
+          VERSION="${{ needs.prepare.outputs.version }}"
+          # Keep npm/package.json + optionalDependencies aligned with Cargo.toml
+          # even if only Cargo.toml was bumped directly on main.
+          python3 - "$VERSION" <<'PY'
+          import json, pathlib, sys
+          version = sys.argv[1]
+          p = pathlib.Path("npm/package.json")
+          pkg = json.loads(p.read_text())
+          pkg["version"] = version
+          for dep in list(pkg.get("optionalDependencies", {})):
+              if dep.startswith("@rgctl/mcp-"):
+                  pkg["optionalDependencies"][dep] = version
+          p.write_text(json.dumps(pkg, indent=2) + "\n")
+          PY
+          node scripts/build-npm-platform-pkgs.mjs --dist dist --out npm-dist
+
+      # secrets.* cannot appear in step `if:` — check auth inside the step instead.
+      # Uses `npm stage publish` so CI can run with a stage-only npm Granular Access Token
+      # (`NPM_TOKEN`) or OIDC Trusted Publishing (`id-token: write`) without bypassing 2FA.
+      # A maintainer then approves the staged packages via `npmjs.com` or `npm stage approve`.
+      - name: Stage packages on npm
+        if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.draft && !inputs.skip_npm) }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # `npm stage publish` requires npm >= 11.15.0 (and Node >= 22.14.0).
+          npm install -g npm@latest
+          npm --version
+
+          DIST_TAG="latest"
+          if [[ "${TAG}" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+
+          if [[ "${NODE_AUTH_TOKEN}" == "REPLACE_WITH_NPM_TOKEN" ]]; then
+            NODE_AUTH_TOKEN=""
+          fi
+
+          # When using OIDC Trusted Publishing (no NPM_TOKEN secret), remove the
+          # empty authToken line that actions/setup-node writes to ~/.npmrc so npm
+          # exchanges the GitHub OIDC token automatically.
+          if [[ -z "${NODE_AUTH_TOKEN}" ]]; then
+            if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
+              echo "Neither NPM_TOKEN nor GitHub OIDC is available; skipping npm stage publish."
+              exit 0
+            fi
+            rm -f "${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+            echo "Staging on npm via OIDC Trusted Publishing (dist-tag: ${DIST_TAG})"
+          else
+            echo "Staging on npm via stage-only NPM_TOKEN (dist-tag: ${DIST_TAG})"
+          fi
+
+          stage_if_missing() {
+            local dir="$1"
+            local name
+            name="$(node -p "require('./${dir}/package.json').name")"
+            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${name}@${VERSION} (already published)"
+              return 0
+            fi
+            echo "Staging ${name}@${VERSION} from ${dir}..."
+            npm stage publish "${dir}" --access public --provenance --tag "${DIST_TAG}"
+          }
+
+          # 1. Stage all 8 platform packages first.
+          for pkg_dir in npm-dist/*; do
+            if [[ -f "${pkg_dir}/package.json" ]]; then
+              stage_if_missing "${pkg_dir}"
             fi
           done
-          npm publish npm --access public --provenance
+
+          # 2. Stage the umbrella `@rgctl/mcp` package last (with populated npm/checksums.json).
+          stage_if_missing "npm"
+
+          echo ""
+          echo "All packages staged on npm. Approve the 8 @rgctl/mcp-* platform packages first,"
+          echo "then @rgctl/mcp@${VERSION}, via https://www.npmjs.com or 'npm stage approve <stage-id>'."
