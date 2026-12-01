@@ -89,6 +89,18 @@ Paths:
 | Managed binary | `$XDG_DATA_HOME/rgctl-mcp/bin/` |
 | Graph artifacts | `{repo}/.rgctl/` |
 
+## Integration tests
+
+```bash
+./scripts/integration/run-e2e.sh
+```
+
+This builds the release binary, runs every MCP tool over stdio and Streamable
+HTTP against coolstore and metasfresh, and verifies Claude Code can connect to
+both transports. Results are written to `target/mcp-e2e-report.json` and a
+question/answer transcript at `target/mcp-e2e-transcript.md`. See
+[scripts/integration/README.md](scripts/integration/README.md).
+
 ## Development
 
 ```bash

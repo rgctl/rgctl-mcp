@@ -30,11 +30,14 @@ Run before opening or updating a PR:
 
 ## Releasing
 
+`rgctl-mcp` uses the same Cargo-driven release flow as `rgctl`:
+
 ```bash
-./scripts/bump-version.sh 0.2.0
-git commit -s -m "release: v0.2.0"
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin main v0.2.0
+# Option A: Open an automated Release PR from GitHub Actions:
+gh workflow run release-pr.yml -f bump=patch
+
+# Option B: Bump locally and open a Release PR:
+./scripts/bump-version.sh patch --pr
 ```
 
-Pushing `v*` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds all 8 platform archives, generates `SHA256SUMS` and `npm/checksums.json`, builds the `@rgctl/mcp-*` platform npm packages, and publishes the GitHub Release.
+When the version bump lands on `main`, [`.github/workflows/release.yml`](.github/workflows/release.yml) detects that `vX.Y.Z` does not exist yet, automatically creates and pushes the tag, builds all 8 platform archives, publishes the GitHub Release (`SHA256SUMS.txt` + optional `docs/releases/vX.Y.Z.md`), and stages `@rgctl/mcp-*` + `@rgctl/mcp` on npm via `npm stage publish` (using the stage-only `NPM_TOKEN` or OIDC Trusted Publishing). A maintainer then approves the staged packages with 2FA on npmjs.com or via `npm stage approve <stage-id>` (approving the 8 `@rgctl/mcp-*` platform packages before `@rgctl/mcp`).
