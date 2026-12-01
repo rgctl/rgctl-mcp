@@ -10,20 +10,26 @@
  *   rgctl-mcp-<version>-<target>.(tar.gz|zip)
  *   binaries/<target>/rgctl-mcp(.exe)
  */
-'use strict';
 
-const crypto = require('node:crypto');
-const fs = require('node:fs');
-const path = require('node:path');
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const { TARGETS } = require('../npm/lib/platform');
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const require = createRequire(import.meta.url);
+
+const { TARGETS } = require('../npm/lib/platform.js');
 const rootPkg = require('../npm/package.json');
 
 function parseArgs(argv) {
-  const out = { dist: 'dist', out: 'npm-dist' };
+  const out = { dist: 'dist', out: 'npm-dist', checksums: null };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--dist' && argv[i + 1]) out.dist = argv[++i];
     else if (argv[i] === '--out' && argv[i + 1]) out.out = argv[++i];
+    else if (argv[i] === '--checksums' && argv[i + 1]) out.checksums = argv[++i];
   }
   return out;
 }
@@ -33,9 +39,10 @@ function sha256File(file) {
 }
 
 function main() {
-  const { dist, out } = parseArgs(process.argv.slice(2));
+  const { dist, out, checksums: checksumsOverride } = parseArgs(process.argv.slice(2));
   const version = rootPkg.version;
   const checksums = {};
+  let builtPackages = 0;
 
   fs.mkdirSync(out, { recursive: true });
 
@@ -89,11 +96,15 @@ function main() {
     if (fs.existsSync(licenseSrc)) {
       fs.copyFileSync(licenseSrc, path.join(pkgDir, 'LICENSE'));
     }
+    builtPackages += 1;
   }
 
-  const checksumsPath = path.resolve(__dirname, '..', 'npm', 'checksums.json');
+  const checksumsPath =
+    checksumsOverride || path.resolve(__dirname, '..', 'npm', 'checksums.json');
   fs.writeFileSync(checksumsPath, JSON.stringify(checksums, null, 2) + '\n');
-  console.log(`wrote ${Object.keys(checksums).length} checksum(s) to ${checksumsPath}`);
+  console.log(
+    `built ${builtPackages} platform package(s) and wrote ${Object.keys(checksums).length} checksum(s) to ${checksumsPath}`
+  );
 }
 
 main();

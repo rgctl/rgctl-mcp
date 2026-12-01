@@ -1,5 +1,6 @@
 'use strict';
 
+const { execFileSync } = require('node:child_process');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -75,6 +76,41 @@ test('linkStable atomically swaps versions and tracks current version', async ()
   } finally {
     if (prevDataDir === undefined) delete process.env.RGCTL_MCP_DATA_DIR;
     else process.env.RGCTL_MCP_DATA_DIR = prevDataDir;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('build-npm-platform-pkgs.mjs generates platform packages and checksums', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rgctl-mcp-build-pkgs-'));
+  try {
+    const version = require('../package.json').version;
+    const dist = path.join(tmp, 'dist');
+    const out = path.join(tmp, 'npm-dist');
+    const checksums = path.join(tmp, 'checksums.json');
+    const target = 'x86_64-unknown-linux-gnu';
+
+    fs.mkdirSync(path.join(dist, 'binaries', target), { recursive: true });
+    fs.writeFileSync(path.join(dist, `rgctl-mcp-${version}-${target}.tar.gz`), 'fake-archive');
+    fs.writeFileSync(path.join(dist, 'binaries', target, 'rgctl-mcp'), 'fake-bin');
+
+    const script = path.resolve(__dirname, '..', '..', 'scripts', 'build-npm-platform-pkgs.mjs');
+    execFileSync(process.execPath, [script, '--dist', dist, '--out', out, '--checksums', checksums], {
+      stdio: 'pipe',
+    });
+
+    const sums = JSON.parse(fs.readFileSync(checksums, 'utf8'));
+    assert.equal(sums[target], sha256(Buffer.from('fake-archive')));
+
+    const pkgJson = JSON.parse(
+      fs.readFileSync(path.join(out, 'linux-x64-gnu', 'package.json'), 'utf8')
+    );
+    assert.equal(pkgJson.name, '@rgctl/mcp-linux-x64-gnu');
+    assert.equal(pkgJson.version, version);
+    assert.equal(pkgJson.license, 'MIT');
+
+    const exportedBin = require(path.join(out, 'linux-x64-gnu'));
+    assert.equal(fs.readFileSync(exportedBin, 'utf8'), 'fake-bin');
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
