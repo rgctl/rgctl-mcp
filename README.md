@@ -61,8 +61,10 @@ bind = "127.0.0.1:7331"
 
 [rgctl]
 binary = "rgctl"
-min_version = "0.4.9"
+min_version = "0.4.29"
 timeout_secs = 120
+# Optional memory/thread limits for constrained/containerized discover:
+# with_limits = "max-mem-mb=4096,threads=1"
 
 [defaults]
 repo = "my-repo"
@@ -107,4 +109,4 @@ printf '%s\n' \
 
 ## License
 
-MIT OR Apache-2.0
+MIT

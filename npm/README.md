@@ -15,7 +15,7 @@ and installs the binary at a stable path.
 
 ## Requirements
 
-- `rgctl >= 0.4.9` on `PATH` (or an absolute path in the config)
+- `rgctl >= 0.4.29` on `PATH` (or an absolute path in the config)
 - Node 20+ **only** for the npx installer; the MCP server itself is native
 - An MCP client (Claude Code, Cursor, Codex, VS Code, …)
 
@@ -90,4 +90,4 @@ npm --prefix npm exec -- rgctl-mcp doctor
 
 ## License
 
-MIT OR Apache-2.0
+MIT

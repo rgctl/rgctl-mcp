@@ -1,0 +1,94 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  commit-policy:
+    name: DCO sign-off & no AI commit trailers
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check commit policy
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 scripts/check-no-ai-commit-trailers.py \
+            --require-dco \
+            --range "${BASE_SHA}..${HEAD_SHA}"
+
+  lint-and-lockstep:
+    name: Format, Clippy & Version Lockstep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: swatinem/rust-cache@v2
+      - name: Version lockstep
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re
+          cargo = re.search(r'(?m)^version = "([^"]+)"', pathlib.Path("Cargo.toml").read_text()).group(1)
+          pkg = json.loads(pathlib.Path("npm/package.json").read_text())
+          srv = json.loads(pathlib.Path("server.json").read_text())
+          assert pkg["version"] == cargo
+          assert srv["version"] == cargo
+          for dep, ver in pkg.get("optionalDependencies", {}).items():
+              if dep.startswith("@rgctl/mcp-"):
+                  assert ver == cargo
+          PY
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  rust-test:
+    name: Rust tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+
+  npm:
+    name: npm wrapper tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Test wrapper
+        run: npm --prefix npm test

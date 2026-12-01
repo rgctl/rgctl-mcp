@@ -3,14 +3,21 @@
 pub mod json;
 
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_MIN_RGCTL_VERSION};
 use crate::error::ToolError;
 use crate::registry::Repo;
+
+const MAX_STDERR_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Runner {
@@ -18,6 +25,8 @@ pub struct Runner {
     version: semver::Version,
     default_timeout: Duration,
     max_output_bytes: usize,
+    with_limits: Option<String>,
+    query_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Debug)]
@@ -34,6 +43,8 @@ pub enum RunError {
     Spawn(#[source] std::io::Error),
     #[error("rgctl timed out")]
     Timeout,
+    #[error("rgctl request was cancelled")]
+    Cancelled,
     #[error("rgctl produced {bytes} bytes, over the {cap} byte cap")]
     OutputTooLarge { bytes: usize, cap: usize },
     #[error("invalid rgctl JSON: {0}")]
@@ -72,7 +83,7 @@ impl Runner {
             anyhow::anyhow!("could not parse rgctl version from {:?}", stdout.trim())
         })?;
         let min = semver::Version::parse(&config.rgctl.min_version)
-            .unwrap_or_else(|_| semver::Version::new(0, 4, 9));
+            .unwrap_or_else(|_| semver::Version::parse(DEFAULT_MIN_RGCTL_VERSION).expect("semver"));
         if version < min {
             return Err(RunError::VersionTooOld {
                 found: version,
@@ -82,11 +93,21 @@ impl Runner {
         }
 
         let max_output_bytes = (config.defaults.max_output_kb.max(16) * 1024) as usize;
+        let with_limits = config
+            .rgctl
+            .with_limits
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("RGCTL_WITH_LIMITS").ok());
+        let max_concurrent_queries = config.limits.max_concurrent_queries.max(1);
+
         Ok(Self {
             binary,
             version,
             default_timeout: Duration::from_secs(config.rgctl.timeout_secs.max(1)),
             max_output_bytes,
+            with_limits,
+            query_semaphore: Arc::new(Semaphore::new(max_concurrent_queries)),
         })
     }
 
@@ -102,7 +123,21 @@ impl Runner {
         self.default_timeout
     }
 
+    pub fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
+    }
+
+    /// Build a command for fast, short-lived query invocations.
     pub fn command(&self, workdir: &Path, args: &[String]) -> Command {
+        self.base_command(workdir, args, "warn")
+    }
+
+    /// Build a command for long-running background jobs (info logs, honors `with_limits`).
+    pub fn command_for_job(&self, workdir: &Path, args: &[String]) -> Command {
+        self.base_command(workdir, args, "info")
+    }
+
+    fn base_command(&self, workdir: &Path, args: &[String], rust_log: &str) -> Command {
         let mut command = Command::new(&self.binary);
         command
             .current_dir(workdir)
@@ -114,25 +149,27 @@ impl Runner {
             .env("RGCTL_FORMAT", "json")
             .env("NO_COLOR", "1")
             .env("CLICOLOR", "0")
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", rust_log)
             .env_remove("RGCTL_BASE_ARTIFACT")
-            .env_remove("RGCTL_WITH_LIMITS")
             .env_remove("RGCTL_LOSSLESS")
             .kill_on_drop(true);
+        if let Some(limits) = &self.with_limits {
+            command.env("RGCTL_WITH_LIMITS", limits);
+        }
         command
     }
 
     pub async fn run_json(&self, repo: &Repo, args: &[String]) -> Result<RunOutput, RunError> {
-        self.run_json_with_env(repo, args, &[]).await
+        self.run_json_at(&repo.path, args, &[], None).await
     }
 
-    pub async fn run_json_with_env(
+    pub async fn run_json_cancellable(
         &self,
         repo: &Repo,
         args: &[String],
-        envs: &[(String, String)],
+        cancel: Option<CancellationToken>,
     ) -> Result<RunOutput, RunError> {
-        self.run_json_at(&repo.path, args, envs).await
+        self.run_json_at(&repo.path, args, &[], cancel).await
     }
 
     pub async fn run_json_at(
@@ -140,29 +177,82 @@ impl Runner {
         workdir: &Path,
         args: &[String],
         envs: &[(String, String)],
+        cancel: Option<CancellationToken>,
     ) -> Result<RunOutput, RunError> {
+        let _permit = self
+            .query_semaphore
+            .acquire()
+            .await
+            .map_err(|_| RunError::Cancelled)?;
+
         let mut command = self.command(workdir, args);
         for (key, value) in envs {
             command.env(key, value);
         }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
         let started = Instant::now();
-        let output = tokio::time::timeout(self.default_timeout, command.output())
-            .await
-            .map_err(|_| RunError::Timeout)?
-            .map_err(RunError::Spawn)?;
+        let mut child = command.spawn().map_err(RunError::Spawn)?;
+        let stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| RunError::Parse("failed to capture rgctl stdout".into()))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| RunError::Parse("failed to capture rgctl stderr".into()))?;
+
+        let stdout_cap = self.max_output_bytes;
+        let run_future = async move {
+            let stdout_fut = async {
+                let mut buf = Vec::new();
+                let mut limited = stdout_pipe.take((stdout_cap + 1) as u64);
+                limited.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+            let stderr_fut = async {
+                let mut buf = Vec::new();
+                let mut limited = stderr_pipe.take(MAX_STDERR_BYTES);
+                limited.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, std::io::Error>(buf)
+            };
+
+            let (stdout_res, stderr_res) = tokio::join!(stdout_fut, stderr_fut);
+            let stdout_bytes = stdout_res.map_err(RunError::Spawn)?;
+            let stderr_bytes = stderr_res.map_err(RunError::Spawn)?;
+
+            if stdout_bytes.len() > stdout_cap {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(RunError::OutputTooLarge {
+                    bytes: stdout_bytes.len(),
+                    cap: stdout_cap,
+                });
+            }
+
+            let status = child.wait().await.map_err(RunError::Spawn)?;
+            Ok((stdout_bytes, stderr_bytes, status))
+        };
+
+        let (stdout_bytes, stderr_bytes, status) = match cancel {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => return Err(RunError::Cancelled),
+                res = tokio::time::timeout(self.default_timeout, run_future) => {
+                    res.map_err(|_| RunError::Timeout)??
+                }
+            },
+            None => tokio::time::timeout(self.default_timeout, run_future)
+                .await
+                .map_err(|_| RunError::Timeout)??,
+        };
+
         let duration_ms = started.elapsed().as_millis() as u64;
-
-        if output.stdout.len() > self.max_output_bytes {
-            return Err(RunError::OutputTooLarge {
-                bytes: output.stdout.len(),
-                cap: self.max_output_bytes,
-            });
-        }
-
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let exit_code = output.status.code().unwrap_or(-1);
-        let docs = json::parse_documents(&output.stdout).map_err(|error| {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+        let exit_code = status.code().unwrap_or(-1);
+        let docs = json::parse_documents(&stdout_bytes).map_err(|error| {
             if exit_code != 0 {
                 RunError::Failed {
                     code: exit_code,

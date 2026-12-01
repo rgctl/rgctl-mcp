@@ -4,6 +4,7 @@ use rmcp::Json;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::now_rfc3339;
 use crate::envelope::{Envelope, IndexInfo};
@@ -15,19 +16,60 @@ use crate::state::AppState;
 pub struct StatusArgs {
     /// Registered repo name, alias, or path. Defaults to cwd / configured default.
     pub repo: Option<String>,
-    /// Re-run status even when a cached freshness record exists.
+    /// When false and a cached status check exists, return the cached summary without re-walking the repo (default: true).
     #[serde(default)]
     pub refresh: Option<bool>,
 }
 
-pub async fn run(state: &AppState, args: StatusArgs) -> Result<Json<Envelope>, ToolError> {
+pub struct FetchedStatus {
+    pub payload: Value,
+    pub info: Option<IndexInfo>,
+    pub duration_ms: u64,
+}
+
+pub async fn run(
+    state: &AppState,
+    args: StatusArgs,
+    cancel: Option<CancellationToken>,
+) -> Result<Json<Envelope>, ToolError> {
     let repo = state.resolve_repo(args.repo.as_deref())?;
-    let _refresh = args.refresh; // status is always re-run; kept for schema compatibility
-    let (payload, info) = fetch_status(state, &repo).await?;
+    let refresh = args.refresh.unwrap_or(true);
+    if !refresh {
+        if let Some(cached) = state.cached_index(&repo) {
+            let mut warnings = super::common::stale_warnings(Some(&cached));
+            warnings.push(
+                "returned cached index freshness (refresh=false); pass refresh=true for live capabilities"
+                    .to_string(),
+            );
+            let data = serde_json::json!({
+                "status": if repo.is_indexed() { "ok" } else { "missing" },
+                "cached": true,
+                "index_current": cached.current,
+                "dirty_files": cached.dirty_files,
+                "checked_at": cached.checked_at,
+            });
+            return Ok(Json(
+                state.envelope(&repo, "status", "3", 0, data, warnings, None),
+            ));
+        }
+    }
+
+    let fetched = fetch_status(state, &repo, cancel).await?;
+    let payload = fetched.payload;
+    let info = fetched.info;
+    let duration_ms = fetched.duration_ms;
     let mut warnings = Vec::new();
     let missing = payload.get("status").and_then(Value::as_str) == Some("missing");
     if missing {
-        warnings.push("repository is not indexed; run rgctl_index(mode=\"discover\")".to_string());
+        if repo.workspace {
+            warnings.push(format!(
+                "merged workspace is not built; run rgctl_index(mode=\"merge\", workspace=\"{}\")",
+                repo.name
+            ));
+        } else {
+            warnings
+                .push("repository is not indexed; run rgctl_index(mode=\"discover\")".to_string());
+        }
     } else {
         if let Some(info) = &info {
             if !info.current {
@@ -48,28 +90,26 @@ pub async fn run(state: &AppState, args: StatusArgs) -> Result<Json<Envelope>, T
             .and_then(|semantic| semantic.get("ready"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !cfg_ready || !semantic_ready {
+        if !repo.workspace && (!cfg_ready || !semantic_ready) {
             warnings.push(
                 "index is not full-profile (CFG/PDG or semantic index missing); run rgctl_index(mode=\"full\")"
                     .to_string(),
             );
         }
     }
-    let data = payload.clone();
-    let command = data
+    let command = payload
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or("status")
         .to_string();
-    let schema_version = crate::envelope::normalize_schema_version(data.get("schema_version"));
-    let duration_ms = 0;
+    let schema_version = crate::envelope::normalize_schema_version(payload.get("schema_version"));
 
     Ok(Json(state.envelope(
         &repo,
         &command,
         &schema_version,
         duration_ms,
-        data,
+        payload,
         warnings,
         None,
     )))
@@ -79,13 +119,15 @@ pub async fn run(state: &AppState, args: StatusArgs) -> Result<Json<Envelope>, T
 pub async fn fetch_status(
     state: &AppState,
     repo: &Repo,
-) -> Result<(Value, Option<IndexInfo>), ToolError> {
+    cancel: Option<CancellationToken>,
+) -> Result<FetchedStatus, ToolError> {
     let argv = vec!["status".to_string()];
     let output = state
         .runner
-        .run_json(repo, &argv)
+        .run_json_cancellable(repo, &argv, cancel)
         .await
         .map_err(|error| super::common::run_error(&state.runner, repo, error))?;
+    let duration_ms = output.duration_ms;
 
     if output.is_missing_status() {
         let payload = output
@@ -99,7 +141,11 @@ pub async fn fetch_status(
             dirty_files: payload.get("dirty_files").and_then(Value::as_u64),
         };
         state.cache_index(repo, info.clone());
-        return Ok((payload, Some(info)));
+        return Ok(FetchedStatus {
+            payload,
+            info: Some(info),
+            duration_ms,
+        });
     }
 
     if !output.success() {
@@ -119,5 +165,9 @@ pub async fn fetch_status(
         dirty_files: payload.get("dirty_files").and_then(Value::as_u64),
     };
     state.cache_index(repo, info.clone());
-    Ok((payload, Some(info)))
+    Ok(FetchedStatus {
+        payload,
+        info: Some(info),
+        duration_ms,
+    })
 }

@@ -4,54 +4,67 @@ use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone)]
-pub struct ToolError {
-    pub code: String,
-    pub message: String,
-    pub repo: Option<String>,
-    pub candidates: Vec<String>,
-    pub recovery: Value,
+struct ToolErrorInner {
+    code: String,
+    message: String,
+    repo: Option<String>,
+    candidates: Vec<String>,
+    recovery: Value,
 }
+
+/// Boxed error payload so `Result<_, ToolError>` stays pointer-sized.
+#[derive(Debug, Clone)]
+pub struct ToolError(Box<ToolErrorInner>);
 
 impl ToolError {
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(ToolErrorInner {
             code: code.into(),
             message: message.into(),
             repo: None,
             candidates: Vec::new(),
             recovery: Value::Null,
-        }
+        }))
+    }
+
+    pub fn code(&self) -> &str {
+        &self.0.code
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0.message
     }
 
     pub fn repo(mut self, repo: impl Into<String>) -> Self {
-        self.repo = Some(repo.into());
+        self.0.repo = Some(repo.into());
         self
     }
 
     pub fn candidates(mut self, candidates: Vec<String>) -> Self {
-        self.candidates = candidates;
+        self.0.candidates = candidates;
         self
     }
 
     pub fn recovery(mut self, recovery: Value) -> Self {
-        self.recovery = recovery;
+        self.0.recovery = recovery;
         self
     }
 
     pub fn into_result(self) -> CallToolResult {
+        let inner = *self.0;
         let mut payload = json!({
             "ok": false,
-            "error_code": self.code,
-            "message": self.message,
+            "error_code": inner.code,
+            "message": inner.message,
         });
-        if let Some(repo) = self.repo {
+        if let Some(repo) = inner.repo {
             payload["repo"] = Value::String(repo);
         }
-        if !self.candidates.is_empty() {
-            payload["candidates"] = json!(self.candidates);
+        if !inner.candidates.is_empty() {
+            payload["candidates"] = json!(inner.candidates);
         }
-        if !self.recovery.is_null() {
-            payload["recovery"] = self.recovery;
+        if !inner.recovery.is_null() {
+            payload["recovery"] = inner.recovery;
         }
         CallToolResult::structured_error(payload)
     }

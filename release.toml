@@ -1,0 +1,15 @@
+# cargo-release config — version bump + git tag for GitHub Release workflow.
+# Mirrors ../rbuilder/release.toml.
+#
+# Dry-run:  cargo release patch
+# Execute:  cargo release patch --execute
+#
+# Use `./scripts/bump-version.sh <version>` to sync Cargo.toml, npm/package.json,
+# optionalDependencies, and server.json in lockstep before tagging.
+
+tag-name = "v{{version}}"
+tag-prefix = ""
+publish = false
+push = true
+push-remote = "origin"
+allow-branch = ["*"]

@@ -13,8 +13,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_VERSION: u32 = 1;
+pub const DEFAULT_MIN_RGCTL_VERSION: &str = "0.4.29";
 
-fn home_dir() -> PathBuf {
+pub fn home_dir() -> PathBuf {
     env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)
@@ -30,7 +31,7 @@ fn xdg_or(env_key: &str, fallback: impl FnOnce() -> PathBuf) -> PathBuf {
     fallback()
 }
 
-/// Expand a leading `~` and environment variables are deliberately not expanded.
+/// Expand a leading `~`; environment variables are deliberately not expanded.
 pub fn expand_tilde(path: impl AsRef<Path>) -> PathBuf {
     let path = path.as_ref();
     let text = path.to_string_lossy();
@@ -41,6 +42,22 @@ pub fn expand_tilde(path: impl AsRef<Path>) -> PathBuf {
         return home_dir().join(rest);
     }
     path.to_path_buf()
+}
+
+/// Normalize a directory basename or display name into a stable registry slug.
+pub fn slugify(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut last_dash = true;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            output.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            output.push('-');
+            last_dash = true;
+        }
+    }
+    output.trim_matches('-').to_string()
 }
 
 pub fn config_dir() -> PathBuf {
@@ -79,6 +96,34 @@ pub fn state_dir() -> PathBuf {
     .join("rgctl-mcp")
 }
 
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("RGCTL_MCP_DATA_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    xdg_or("XDG_DATA_HOME", || {
+        #[cfg(windows)]
+        {
+            if let Some(local) = env::var_os("LOCALAPPDATA") {
+                return PathBuf::from(local);
+            }
+        }
+        home_dir().join(".local").join("share")
+    })
+    .join("rgctl-mcp")
+}
+
+/// Stable managed launcher path installed by `@rgctl/mcp` (matches `npm/lib/paths.js`).
+pub fn stable_binary_path() -> PathBuf {
+    let exe = if cfg!(windows) {
+        "rgctl-mcp.exe"
+    } else {
+        "rgctl-mcp"
+    };
+    data_dir().join("bin").join(exe)
+}
+
 pub fn config_path() -> PathBuf {
     if let Some(path) = env::var_os("RGCTL_MCP_CONFIG") {
         if !path.is_empty() {
@@ -86,6 +131,12 @@ pub fn config_path() -> PathBuf {
         }
     }
     config_dir().join("config.toml")
+}
+
+pub fn effective_config_path(override_path: Option<&Path>) -> PathBuf {
+    override_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(config_path)
 }
 
 pub fn jobs_dir() -> PathBuf {
@@ -105,6 +156,7 @@ pub struct Config {
     pub defaults: DefaultsConfig,
     pub limits: LimitsConfig,
     pub vuln: VulnConfig,
+    pub review: ReviewConfig,
     pub repos: BTreeMap<String, RepoConfig>,
     pub workspaces: BTreeMap<String, WorkspaceConfig>,
 }
@@ -118,6 +170,7 @@ impl Default for Config {
             defaults: DefaultsConfig::default(),
             limits: LimitsConfig::default(),
             vuln: VulnConfig::default(),
+            review: ReviewConfig::default(),
             repos: BTreeMap::new(),
             workspaces: BTreeMap::new(),
         }
@@ -154,14 +207,19 @@ pub struct RgctlConfig {
     pub min_version: String,
     /// Timeout for a single query call.
     pub timeout_secs: u64,
+    /// Optional `RGCTL_WITH_LIMITS` spec for constrained/containerized discover
+    /// (e.g. `"max-mem-mb=4096,threads=1"`). Falls back to env `RGCTL_WITH_LIMITS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_limits: Option<String>,
 }
 
 impl Default for RgctlConfig {
     fn default() -> Self {
         Self {
             binary: "rgctl".to_string(),
-            min_version: "0.4.9".to_string(),
+            min_version: DEFAULT_MIN_RGCTL_VERSION.to_string(),
             timeout_secs: 120,
+            with_limits: None,
         }
     }
 }
@@ -171,7 +229,7 @@ impl Default for RgctlConfig {
 pub struct DefaultsConfig {
     /// Repo id used when the caller does not pass one and cwd is not inside a repo.
     pub repo: Option<String>,
-    /// `warn` or `update`.
+    /// `warn` (default) or `update` (advisory flag; `update` is reserved for future auto-refresh).
     pub on_stale: String,
     /// Hard cap for a single tool result.
     pub max_output_kb: u64,
@@ -229,6 +287,13 @@ impl Default for VulnConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ReviewConfig {
+    /// Roots outside the repository that `base_artifact` / `head_artifact` may reference.
+    pub allow_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RepoConfig {
     pub path: String,
     pub aliases: Vec<String>,
@@ -243,7 +308,7 @@ pub struct WorkspaceConfig {
 
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+        let path = effective_config_path(path);
         if !path.exists() {
             return Ok(Self::default());
         }
@@ -256,14 +321,14 @@ impl Config {
     }
 
     pub fn save(&self, path: Option<&Path>) -> Result<PathBuf> {
-        let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+        let path = effective_config_path(path);
         self.validate()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create config dir {}", parent.display()))?;
         }
         let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
+        let tmp = path.with_extension(format!("toml.tmp.{}", std::process::id()));
         fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
         fs::rename(&tmp, &path).with_context(|| format!("rename {}", path.display()))?;
         Ok(path)
@@ -279,6 +344,9 @@ impl Config {
         }
         if self.server.transport != "stdio" && self.server.transport != "http" {
             anyhow::bail!("server.transport must be 'stdio' or 'http'");
+        }
+        if self.defaults.on_stale != "warn" && self.defaults.on_stale != "update" {
+            anyhow::bail!("defaults.on_stale must be 'warn' or 'update'");
         }
         semver::Version::parse(&self.rgctl.min_version)
             .context("rgctl.min_version is not valid semver")?;
@@ -322,5 +390,18 @@ mod tests {
         let mut config = Config::default();
         config.server.transport = "carrier-pigeon".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_on_stale() {
+        let mut config = Config::default();
+        config.defaults.on_stale = "ignore".into();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn slugs_names_consistently() {
+        assert_eq!(slugify("My  Repo_2"), "my-repo-2");
+        assert_eq!(slugify("--"), "");
     }
 }

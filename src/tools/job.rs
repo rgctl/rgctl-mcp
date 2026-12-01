@@ -28,28 +28,38 @@ pub struct JobArgs {
 }
 
 pub async fn run(state: &AppState, args: JobArgs) -> Result<Json<Envelope>, ToolError> {
-    let record = state
+    let mut record = state
         .jobs
         .get(&args.job_id)
         .ok_or_else(|| ToolError::new("JOB_NOT_FOUND", format!("no job {}", args.job_id)))?;
-    let repo = state
-        .registry
-        .get(&record.repo)
-        .cloned()
-        .unwrap_or_else(|| Repo {
-            name: record.repo.clone(),
-            path: std::env::current_dir().unwrap_or_else(|_| ".".into()),
-            aliases: Vec::new(),
-            tags: Vec::new(),
-            pinned: false,
-        });
+    let registry = state.registry();
+    let repo = registry.get(&record.repo).cloned().unwrap_or_else(|| Repo {
+        name: record.repo.clone(),
+        path: std::env::current_dir().unwrap_or_else(|_| ".".into()),
+        aliases: Vec::new(),
+        tags: Vec::new(),
+        pinned: false,
+        workspace: false,
+    });
 
+    let mut warnings = Vec::new();
     let data = match args.action {
         JobAction::Status => serde_json::to_value(&record)
             .map_err(|error| ToolError::new("JOB_FAILED", error.to_string()))?,
         JobAction::Logs => {
-            let bytes = args.tail_bytes.unwrap_or(8192).clamp(256, 65536);
-            let logs = state.jobs.logs(&args.job_id, bytes)?;
+            let bytes = match args.tail_bytes {
+                Some(requested) => {
+                    let clamped = requested.clamp(256, 65536);
+                    if clamped != requested {
+                        warnings.push(format!(
+                            "parameter `tail_bytes`={requested} was clamped to {clamped} (allowed range 256..=65536)"
+                        ));
+                    }
+                    clamped
+                }
+                None => 8192,
+            };
+            let logs = state.jobs.logs(&args.job_id, bytes).await?;
             json!({
                 "job_id": args.job_id,
                 "status": record.status,
@@ -58,7 +68,7 @@ pub async fn run(state: &AppState, args: JobArgs) -> Result<Json<Envelope>, Tool
             })
         }
         JobAction::Result => {
-            let result = state.jobs.result(&args.job_id)?;
+            let result = state.jobs.result(&args.job_id).await?;
             json!({
                 "job_id": args.job_id,
                 "status": record.status,
@@ -66,13 +76,12 @@ pub async fn run(state: &AppState, args: JobArgs) -> Result<Json<Envelope>, Tool
             })
         }
         JobAction::Cancel => {
-            let record = state.jobs.cancel(&args.job_id)?;
+            record = state.jobs.cancel(&args.job_id)?;
             serde_json::to_value(&record)
                 .map_err(|error| ToolError::new("JOB_FAILED", error.to_string()))?
         }
     };
 
-    let mut warnings = Vec::new();
     if record.status == "running" {
         warnings.push("job is still running; poll again with action=status".into());
     }

@@ -5,6 +5,7 @@ const path = require('node:path');
 
 const { platformInfo } = require('./platform');
 const { stablePath } = require('./paths');
+const { isStableCurrent } = require('./install');
 
 function exists(file) {
   try {
@@ -44,7 +45,8 @@ function optionalPlatformBinary() {
 /**
  * Resolution order:
  * 1. RGCTL_MCP_BINARY
- * 2. managed install (~/.local/share/rgctl-mcp/bin/rgctl-mcp)
+ * 2. managed install (~/.local/share/rgctl-mcp/bin/rgctl-mcp), unless
+ *    `install=true` and the managed install is an older version
  * 3. local cargo build output
  * 4. platform optionalDependency (npx cache)
  * 5. download, only when install=true
@@ -58,8 +60,11 @@ async function resolveBinary({ install = false } = {}) {
     return explicit;
   }
 
+  const pkgVersion = require('../package.json').version;
   const stable = stablePath();
-  if (exists(stable)) return stable;
+  if (exists(stable) && (!install || isStableCurrent(pkgVersion))) {
+    return stable;
+  }
 
   const dev = localDevBinary();
   if (dev) return dev;

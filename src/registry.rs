@@ -17,6 +17,8 @@ pub struct Repo {
     pub aliases: Vec<String>,
     pub tags: Vec<String>,
     pub pinned: bool,
+    /// True when this entry represents a merged workspace under `$XDG_STATE_HOME/rgctl-mcp/workspaces/`.
+    pub workspace: bool,
 }
 
 impl Repo {
@@ -100,6 +102,26 @@ impl Registry {
                 aliases: entry.aliases.clone(),
                 tags: entry.tags.clone(),
                 pinned: false,
+                workspace: false,
+            });
+        }
+
+        for ws_name in config.workspaces.keys() {
+            if repos.iter().any(|repo| &repo.name == ws_name) {
+                warnings.push(format!(
+                    "workspace '{ws_name}' collides with a registered repo of the same name; ignoring workspace entry"
+                ));
+                continue;
+            }
+            let ws_path =
+                canonical_or_self(&crate::config::state_dir().join("workspaces").join(ws_name));
+            repos.push(Repo {
+                name: ws_name.clone(),
+                path: ws_path,
+                aliases: Vec::new(),
+                tags: vec!["workspace".to_string()],
+                pinned: false,
+                workspace: true,
             });
         }
 
@@ -135,6 +157,7 @@ impl Registry {
                         aliases: Vec::new(),
                         tags: Vec::new(),
                         pinned: true,
+                        workspace: false,
                     });
                 }
             }
@@ -180,10 +203,21 @@ impl Registry {
     /// Resolution order:
     /// 1. explicit name/alias/path
     /// 2. `--repo` pin
-    /// 3. cwd inside a registered repo
-    /// 4. configured default
-    /// 5. the only registered repo
+    /// 3. MCP client roots inside a registered repo
+    /// 4. cwd inside a registered repo
+    /// 5. configured default
+    /// 6. the only registered repo
+    #[cfg(test)]
     pub fn resolve(&self, requested: Option<&str>, cwd: &Path) -> Result<Repo, ResolveError> {
+        self.resolve_with_roots(requested, &[], cwd)
+    }
+
+    pub fn resolve_with_roots(
+        &self,
+        requested: Option<&str>,
+        roots: &[PathBuf],
+        cwd: &Path,
+    ) -> Result<Repo, ResolveError> {
         if let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) {
             if let Some(repo) = self.get(requested) {
                 self.ensure_exists(repo)?;
@@ -208,6 +242,13 @@ impl Registry {
 
         if let Some(name) = &self.pinned {
             if let Some(repo) = self.get(name) {
+                self.ensure_exists(repo)?;
+                return Ok(repo.clone());
+            }
+        }
+
+        for root in roots {
+            if let Some(repo) = self.repo_for_cwd(root) {
                 self.ensure_exists(repo)?;
                 return Ok(repo.clone());
             }
@@ -245,7 +286,10 @@ impl Registry {
     }
 
     fn ensure_exists(&self, repo: &Repo) -> Result<(), ResolveError> {
-        if repo.path.is_dir() {
+        // Workspaces are materialized on first `rgctl_index(mode="merge")`;
+        // allow resolution so `ensure_indexed` can return an actionable
+        // `GRAPH_NOT_FOUND` recovery hint pointing at `mode="merge"`.
+        if repo.workspace || repo.path.is_dir() {
             Ok(())
         } else {
             Err(ResolveError::Missing {
@@ -410,6 +454,7 @@ mod tests {
             aliases: vec![],
             tags: vec![],
             pinned: false,
+            workspace: false,
         };
 
         assert!(repo_path(&repo, "inside.txt").is_ok());
@@ -417,5 +462,48 @@ mod tests {
             repo_path(&repo, "../outside.txt"),
             Err(PathError::Escapes(_))
         ));
+    }
+
+    #[test]
+    fn loads_workspaces_and_resolves_client_roots_before_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = tmp.path().join("first");
+        let second = tmp.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        let mut config = Config::default();
+        config.repos.insert(
+            "first".into(),
+            crate::config::RepoConfig {
+                path: first.display().to_string(),
+                aliases: vec![],
+                tags: vec![],
+            },
+        );
+        config.repos.insert(
+            "second".into(),
+            crate::config::RepoConfig {
+                path: second.display().to_string(),
+                aliases: vec![],
+                tags: vec![],
+            },
+        );
+        config.workspaces.insert(
+            "combined".into(),
+            crate::config::WorkspaceConfig {
+                repos: vec!["first".into(), "second".into()],
+            },
+        );
+
+        let registry = Registry::from_config(&config, None);
+        let ws = registry.resolve(Some("combined"), tmp.path()).unwrap();
+        assert!(ws.workspace);
+        assert_eq!(ws.name, "combined");
+
+        let resolved = registry
+            .resolve_with_roots(None, std::slice::from_ref(&second), &first)
+            .unwrap();
+        assert_eq!(resolved.name, "second");
     }
 }

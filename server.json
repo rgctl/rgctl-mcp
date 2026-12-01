@@ -1,0 +1,45 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.rgctl/rgctl-mcp",
+  "title": "rgctl MCP Server",
+  "description": "Multi-repo code knowledge graph, blast-radius, CFG/PDG flow, PR review, and vulnerability reachability tools for AI agents powered by rgctl.",
+  "repository": {
+    "url": "https://github.com/rgctl/rgctl-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@rgctl/mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--stdio"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "RGCTL_MCP_CONFIG",
+          "description": "Path to rgctl-mcp config.toml",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "RGCTL_WITH_LIMITS",
+          "description": "Optional memory/thread limits for constrained discover (e.g. max-mem-mb=4096,threads=1)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,8 +1,9 @@
 {
   "name": "@rgctl/mcp",
+  "mcpName": "io.rgctl/rgctl-mcp",
   "version": "0.1.0",
   "description": "MCP server for rgctl — multi-repo code graph tools for AI agents",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/rgctl/rgctl-mcp.git"
@@ -28,8 +29,10 @@
     "@rgctl/mcp-linux-x64-gnu": "0.1.0",
     "@rgctl/mcp-linux-arm64-gnu": "0.1.0",
     "@rgctl/mcp-linux-x64-musl": "0.1.0",
+    "@rgctl/mcp-linux-arm64-musl": "0.1.0",
     "@rgctl/mcp-darwin-x64": "0.1.0",
     "@rgctl/mcp-darwin-arm64": "0.1.0",
-    "@rgctl/mcp-win32-x64-msvc": "0.1.0"
+    "@rgctl/mcp-win32-x64-msvc": "0.1.0",
+    "@rgctl/mcp-win32-arm64-msvc": "0.1.0"
   }
 }

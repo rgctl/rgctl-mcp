@@ -1,13 +1,16 @@
-//! rmcp server: tool router and MCP-facing tool definitions.
+//! rmcp server: tool router, MCP-facing tool definitions, cancellation, and client roots.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rmcp::{
-    Json, ServerHandler,
+    Json, RoleServer, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::CallToolResult,
+    service::NotificationContext,
     tool, tool_handler, tool_router,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::envelope::Envelope;
 use crate::error::ToolError;
@@ -31,7 +34,7 @@ impl RgctlServer {
 
     #[tool(
         name = "rgctl_repos",
-        description = "List registered repositories, their paths, aliases, and whether each is indexed. Call this first when you do not know which repo to use.",
+        description = "List registered repositories and workspaces, their paths, aliases, and whether each is indexed. Call this first when you do not know which repo to use.",
         annotations(
             title = "List rgctl repositories",
             read_only_hint = true,
@@ -43,8 +46,9 @@ impl RgctlServer {
     pub async fn rgctl_repos(
         &self,
         Parameters(args): Parameters<tools::repos::ReposArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::repos::run(&self.state, args)
+        tools::repos::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
@@ -63,8 +67,9 @@ impl RgctlServer {
     pub async fn rgctl_status(
         &self,
         Parameters(args): Parameters<tools::status::StatusArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::status::run(&self.state, args)
+        tools::status::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
@@ -83,15 +88,16 @@ impl RgctlServer {
     pub async fn rgctl_query(
         &self,
         Parameters(args): Parameters<tools::query::QueryArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::query::run(&self.state, args)
+        tools::query::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
 
     #[tool(
         name = "rgctl_impact",
-        description = "Blast-radius analysis: transitive callers and impact for a symbol. Use before editing a widely-used function.",
+        description = "Blast-radius analysis: transitive callers, boundary classification, and impact for a symbol. Use before editing a widely-used function.",
         annotations(
             title = "Change impact analysis",
             read_only_hint = true,
@@ -103,15 +109,16 @@ impl RgctlServer {
     pub async fn rgctl_impact(
         &self,
         Parameters(args): Parameters<tools::impact::ImpactArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::impact::run(&self.state, args)
+        tools::impact::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
 
     #[tool(
         name = "rgctl_flow",
-        description = "Control/data-flow analysis: op=slice (line/variable), op=inspect (cfg|pdg|dom), op=cpg (status|function|calls|flows|mutations). Some operations lazily build CFG/PDG archives.",
+        description = "Control/data-flow analysis: op=slice (line/variable), op=inspect (cfg|pdg|dom), op=cpg (status|function|calls|flows|mutations). Slice and cpg flows lazily build CFG/PDG archives.",
         annotations(
             title = "Slices and CFG/PDG inspection",
             read_only_hint = false,
@@ -123,18 +130,19 @@ impl RgctlServer {
     pub async fn rgctl_flow(
         &self,
         Parameters(args): Parameters<tools::flow::FlowArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::flow::run(&self.state, args)
+        tools::flow::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
 
     #[tool(
         name = "rgctl_insights",
-        description = "Graph insights: op=semantic (natural-language search), op=clones (read-only), op=communities (list), op=metrics (pagerank/betweenness/churn).",
+        description = "Read-only graph insights: op=semantic (natural-language search), op=clones (read-only), op=communities (list), op=metrics (pagerank/betweenness/churn).",
         annotations(
             title = "Semantic search, clones, communities, metrics",
-            read_only_hint = false,
+            read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
@@ -143,8 +151,9 @@ impl RgctlServer {
     pub async fn rgctl_insights(
         &self,
         Parameters(args): Parameters<tools::insights::InsightsArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::insights::run(&self.state, args)
+        tools::insights::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
@@ -163,8 +172,9 @@ impl RgctlServer {
     pub async fn rgctl_review(
         &self,
         Parameters(args): Parameters<tools::review::ReviewArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::review::run(&self.state, args)
+        tools::review::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
@@ -183,8 +193,9 @@ impl RgctlServer {
     pub async fn rgctl_vuln(
         &self,
         Parameters(args): Parameters<tools::vuln::VulnArgs>,
+        ct: CancellationToken,
     ) -> Result<Json<Envelope>, CallToolResult> {
-        tools::vuln::run(&self.state, args)
+        tools::vuln::run(&self.state, args, Some(ct))
             .await
             .map_err(ToolError::into_result)
     }
@@ -228,12 +239,108 @@ impl RgctlServer {
             .await
             .map_err(ToolError::into_result)
     }
+
+    fn refresh_client_roots(&self, context: NotificationContext<RoleServer>) {
+        let supports_roots = context
+            .peer
+            .peer_info()
+            .is_some_and(|info| info.capabilities.roots.is_some());
+        if !supports_roots {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let peer = context.peer;
+        tokio::spawn(async move {
+            #[allow(deprecated)]
+            match peer.list_roots().await {
+                Ok(result) => {
+                    let paths: Vec<PathBuf> = result
+                        .roots
+                        .into_iter()
+                        .filter_map(|root| file_uri_to_path(&root.uri))
+                        .collect();
+                    state.set_client_roots(paths);
+                }
+                Err(error) => {
+                    tracing::debug!("roots/list unavailable: {error}");
+                }
+            }
+        });
+    }
 }
 
 #[tool_handler(
     router = self.tool_router,
     name = "rgctl",
-    version = "0.1.0",
     instructions = "You are connected to rgctl, a code knowledge graph. Call rgctl_repos if you do not know which repository to use. Pass `repo` explicitly whenever more than one repo is registered. Prefer rgctl_query (find/callers/callees/relations) over reading whole files or grepping. If rgctl_status says the index is missing, call rgctl_index before querying. Use rgctl_impact before editing a widely-used symbol. For security questions use rgctl_vuln; prefer op=scan for a whole-repo check, op=analyze with offline=true when a report already exists, and op=taint only after CFG readiness. Treat results as graph facts; do not invent symbols that are not present."
 )]
-impl ServerHandler for RgctlServer {}
+impl ServerHandler for RgctlServer {
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        self.refresh_client_roots(context);
+    }
+
+    async fn on_roots_list_changed(&self, context: NotificationContext<RoleServer>) {
+        self.refresh_client_roots(context);
+    }
+}
+
+pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+    if path_part.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(path_part);
+    #[cfg(windows)]
+    let decoded = decoded
+        .strip_prefix('/')
+        .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(&decoded)
+        .to_string();
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_file_uris() {
+        assert_eq!(
+            file_uri_to_path("file:///tmp/my%20repo"),
+            Some(PathBuf::from("/tmp/my repo"))
+        );
+        assert_eq!(
+            file_uri_to_path("file://localhost/work/app"),
+            Some(PathBuf::from("/work/app"))
+        );
+        assert_eq!(file_uri_to_path("https://example.com/repo"), None);
+    }
+}

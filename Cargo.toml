@@ -4,8 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "MCP server for rgctl: multi-repo code graph tools for AI agents"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 repository = "https://github.com/rgctl/rgctl-mcp"
+publish = false
 
 [[bin]]
 name = "rgctl-mcp"
@@ -21,7 +22,17 @@ rmcp = { version = "3.12", features = [
     "schemars",
 ] }
 
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "io-std",
+    "io-util",
+    "net",
+    "signal",
+    "sync",
+    "time",
+] }
 tokio-util = "0.7"
 axum = "0.8"
 tower = "0.5"
@@ -53,3 +64,8 @@ libc = "0.2"
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,219 @@
+# Build release binaries for Linux, macOS, and Windows, generate SHA256SUMS and
+# npm platform packages, and publish a GitHub Release (+ optional npm publish).
+# Modeled on ../rbuilder/.github/workflows/release.yml.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v0.1.0). Defaults to Cargo.toml version.
+        required: false
+        type: string
+      draft:
+        description: Publish as draft release
+        required: false
+        default: false
+        type: boolean
+      publish_npm:
+        description: Publish @rgctl/mcp and platform packages to npm (requires NPM_TOKEN secret)
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(python3 -c 'import re,pathlib; print(re.search(r"(?m)^version = \"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text()).group(1))')"
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            VERSION="${{ inputs.tag }}"
+            VERSION="${VERSION#v}"
+            TAG="v${VERSION}"
+          else
+            VERSION="${CARGO_VERSION}"
+            TAG="v${VERSION}"
+          fi
+          if [[ "${VERSION}" != "${CARGO_VERSION}" ]]; then
+            echo "error: tag version ${VERSION} does not match Cargo.toml ${CARGO_VERSION}" >&2
+            exit 1
+          fi
+          NPM_VERSION="$(node -p "require('./npm/package.json').version")"
+          if [[ "${VERSION}" != "${NPM_VERSION}" ]]; then
+            echo "error: tag version ${VERSION} does not match npm/package.json ${NPM_VERSION}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: rgctl-mcp
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            bin: rgctl-mcp
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin: rgctl-mcp
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            bin: rgctl-mcp
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: rgctl-mcp
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: rgctl-mcp
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: rgctl-mcp.exe
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            bin: rgctl-mcp.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+
+      - name: Install musl tools
+        if: endsWith(matrix.target, '-musl')
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin rgctl-mcp
+
+      - name: Package tar.gz
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.prepare.outputs.version }}"
+          STAGE="dist/stage"
+          mkdir -p "$STAGE" "dist/binaries/${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$STAGE/${{ matrix.bin }}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/binaries/${{ matrix.target }}/${{ matrix.bin }}"
+          cp LICENSE README.md "$STAGE/"
+          tar -czf "dist/rgctl-mcp-${VERSION}-${{ matrix.target }}.tar.gz" -C "$STAGE" .
+
+      - name: Package zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ needs.prepare.outputs.version }}"
+          $target = "${{ matrix.target }}"
+          $bin = "${{ matrix.bin }}"
+          New-Item -ItemType Directory -Force -Path "dist/stage", "dist/binaries/$target" | Out-Null
+          Copy-Item "target/$target/release/$bin" "dist/stage/$bin"
+          Copy-Item "target/$target/release/$bin" "dist/binaries/$target/$bin"
+          Copy-Item LICENSE, README.md "dist/stage/"
+          Compress-Archive -Path "dist/stage/*" -DestinationPath "dist/rgctl-mcp-$version-$target.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/rgctl-mcp-*
+            dist/binaries/${{ matrix.target }}/*
+
+  publish:
+    name: Publish GitHub Release & npm
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and npm platform packages
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum rgctl-mcp-* > SHA256SUMS)
+          node scripts/build-npm-platform-pkgs.mjs --dist dist --out npm-dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare.outputs.tag }}"
+          DRAFT_FLAG=""
+          if [[ "${{ inputs.draft }}" == "true" ]]; then
+            DRAFT_FLAG="--draft"
+          fi
+          gh release create "$TAG" dist/rgctl-mcp-* dist/SHA256SUMS \
+            --title "rgctl-mcp $TAG" \
+            --generate-notes \
+            $DRAFT_FLAG \
+          || gh release upload "$TAG" dist/rgctl-mcp-* dist/SHA256SUMS --clobber
+
+      - name: Publish npm packages
+        if: >-
+          (github.event_name == 'push' || inputs.publish_npm == true) &&
+          secrets.NPM_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pkg in npm-dist/*; do
+            if [[ -f "$pkg/package.json" ]]; then
+              npm publish "$pkg" --access public --provenance
+            fi
+          done
+          npm publish npm --access public --provenance

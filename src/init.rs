@@ -6,7 +6,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::cli::{Cli, InitArgs};
-use crate::config::{Config, expand_tilde};
+use crate::config::{
+    Config, effective_config_path, expand_tilde, home_dir, slugify, stable_binary_path,
+};
 use crate::registry::canonical_or_self;
 use crate::runner::Runner;
 
@@ -42,18 +44,26 @@ pub async fn run(cli: &Cli, args: InitArgs) -> Result<()> {
         bail!("repository path does not exist: {}", repo_path.display());
     }
 
-    let name = repo_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(slugify)
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "repo".to_string());
+    let name = match args
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        Some(explicit) => explicit.to_string(),
+        None => repo_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .map(slugify)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "repo".to_string()),
+    };
 
     if let Some(existing) = config.repos.get(&name) {
         let existing_path = canonical_or_self(&expand_tilde(&existing.path));
         if existing_path != repo_path {
             bail!(
-                "repo name '{name}' is already registered at {}; pass --name or remove it first",
+                "repo name '{name}' is already registered at {}; pass --name <other> or remove it first",
                 existing_path.display()
             );
         }
@@ -71,7 +81,7 @@ pub async fn run(cli: &Cli, args: InitArgs) -> Result<()> {
         binary_entry()?
     };
 
-    let clients = select_clients(args.client.as_deref(), &repo_path);
+    let clients = select_clients(args.client.as_deref(), &repo_path)?;
 
     println!(
         "✔ found rgctl v{} at {}",
@@ -83,7 +93,7 @@ pub async fn run(cli: &Cli, args: InitArgs) -> Result<()> {
     if args.dry_run {
         println!(
             "dry run: config would be written to {}",
-            config_path_display(cli)
+            effective_config_path(cli.config.as_deref()).display()
         );
         for client in &clients {
             println!("dry run: would wire {}", client.as_str());
@@ -103,7 +113,7 @@ pub async fn run(cli: &Cli, args: InitArgs) -> Result<()> {
         print_entry(&entry);
     } else {
         for client in &clients {
-            match write_client(*client, &repo_path, &entry, args.dry_run) {
+            match write_client(*client, &repo_path, &entry) {
                 Ok(path) => println!("✔ wired {} → {}", client.as_str(), path.display()),
                 Err(error) => println!("✖ {}: {error}", client.as_str()),
             }
@@ -117,19 +127,35 @@ pub async fn run(cli: &Cli, args: InitArgs) -> Result<()> {
     Ok(())
 }
 
-fn config_path_display(cli: &Cli) -> String {
-    cli.config
-        .clone()
-        .unwrap_or_else(crate::config::config_path)
-        .display()
-        .to_string()
+/// Resolve the launcher path to embed in client MCP configs.
+///
+/// Crucially, this must **not** `canonicalize()` the managed stable symlink
+/// (`~/.local/share/rgctl-mcp/bin/rgctl-mcp` → `../versions/<ver>/rgctl-mcp`),
+/// otherwise future `npx @rgctl/mcp@latest update` swaps are bypassed.
+pub(crate) fn resolve_launcher_path(current_exe: PathBuf, stable_path: PathBuf) -> PathBuf {
+    if stable_path.is_file() {
+        if let (Ok(cur_real), Ok(stable_real)) =
+            (current_exe.canonicalize(), stable_path.canonicalize())
+        {
+            if cur_real == stable_real {
+                return stable_path;
+            }
+        }
+    }
+    if current_exe.is_absolute() {
+        current_exe
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&current_exe))
+            .unwrap_or(current_exe)
+    }
 }
 
 fn binary_entry() -> Result<Value> {
     let exe = std::env::current_exe().context("current executable")?;
-    let exe = exe.canonicalize().unwrap_or(exe);
+    let launcher = resolve_launcher_path(exe, stable_binary_path());
     Ok(json!({
-        "command": exe.display().to_string(),
+        "command": launcher.display().to_string(),
         "args": ["serve", "--stdio"],
     }))
 }
@@ -154,22 +180,28 @@ fn print_entry(entry: &Value) {
     );
 }
 
-fn select_clients(spec: Option<&str>, repo: &Path) -> Vec<Client> {
+fn select_clients(spec: Option<&str>, repo: &Path) -> Result<Vec<Client>> {
     if let Some(spec) = spec {
         let mut clients = Vec::new();
         for raw in spec.split(',') {
-            let client = match raw.trim() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let client = match trimmed {
                 "claude" => Client::Claude,
                 "cursor" => Client::Cursor,
                 "codex" => Client::Codex,
                 "vscode" => Client::Vscode,
-                _ => continue,
+                other => {
+                    bail!("unknown client '{other}' (expected: claude, cursor, codex, vscode)")
+                }
             };
             if !clients.contains(&client) {
                 clients.push(client);
             }
         }
-        return clients;
+        return Ok(clients);
     }
 
     // Auto-wire only project-local configs. Global Cursor/Codex configs are
@@ -181,45 +213,55 @@ fn select_clients(spec: Option<&str>, repo: &Path) -> Vec<Client> {
     if repo.join(".vscode").is_dir() {
         clients.push(Client::Vscode);
     }
-    clients
+    Ok(clients)
 }
 
-fn write_client(client: Client, repo: &Path, entry: &Value, dry_run: bool) -> Result<PathBuf> {
+fn write_client(client: Client, repo: &Path, entry: &Value) -> Result<PathBuf> {
     match client {
         Client::Claude => {
             let path = repo.join(".mcp.json");
-            write_json_mcp(&path, "mcpServers", entry, dry_run)?;
+            write_json_mcp(&path, "mcpServers", entry)?;
             Ok(path)
         }
         Client::Cursor => {
-            let path = home().join(".cursor").join("mcp.json");
-            write_json_mcp(&path, "mcpServers", entry, dry_run)?;
+            let path = home_dir().join(".cursor").join("mcp.json");
+            write_json_mcp(&path, "mcpServers", entry)?;
             Ok(path)
         }
         Client::Vscode => {
             let path = repo.join(".vscode").join("mcp.json");
-            write_json_mcp(&path, "servers", entry, dry_run)?;
+            let mut vscode_entry = entry.clone();
+            if let Some(obj) = vscode_entry.as_object_mut() {
+                obj.insert("type".to_string(), Value::String("stdio".to_string()));
+            }
+            write_json_mcp(&path, "servers", &vscode_entry)?;
             Ok(path)
         }
         Client::Codex => {
-            let path = home().join(".codex").join("config.toml");
-            write_codex(&path, entry, dry_run)?;
+            let path = home_dir().join(".codex").join("config.toml");
+            write_codex(&path, entry)?;
             Ok(path)
         }
     }
 }
 
-fn write_json_mcp(path: &Path, servers_key: &str, entry: &Value, dry_run: bool) -> Result<()> {
-    if dry_run {
-        return Ok(());
-    }
+pub(crate) fn write_json_mcp(path: &Path, servers_key: &str, entry: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let mut root: Value = if path.exists() {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        serde_json::from_str(&text).unwrap_or_else(|_| json!({}))
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "parse {} as strict JSON (refusing to overwrite existing config; remove comments/trailing commas or edit manually)",
+                    path.display()
+                )
+            })?
+        }
     } else {
         json!({})
     };
@@ -239,10 +281,7 @@ fn write_json_mcp(path: &Path, servers_key: &str, entry: &Value, dry_run: bool) 
     atomic_write(path, text.as_bytes())
 }
 
-fn write_codex(path: &Path, entry: &Value, dry_run: bool) -> Result<()> {
-    if dry_run {
-        return Ok(());
-    }
+pub(crate) fn write_codex(path: &Path, entry: &Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -303,32 +342,15 @@ fn backup(path: &Path) -> Result<()> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!("{e}.tmp.{}", std::process::id()))
+        .unwrap_or_else(|| format!("tmp.{}", std::process::id()));
+    let tmp = path.with_extension(ext);
     std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("rename {}", path.display()))?;
     Ok(())
-}
-
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn slugify(input: &str) -> String {
-    let mut output = String::new();
-    let mut last_dash = true;
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            output.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash {
-            output.push('-');
-            last_dash = true;
-        }
-    }
-    output.trim_matches('-').to_string()
 }
 
 #[cfg(test)]
@@ -336,8 +358,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slugs_repo_names() {
-        assert_eq!(slugify("My Repo_2"), "my-repo-2");
-        assert_eq!(slugify("--"), "");
+    fn write_json_mcp_preserves_existing_servers_and_rejects_malformed_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("mcp.json");
+        std::fs::write(
+            &cfg,
+            r#"{"mcpServers":{"other":{"command":"other-mcp","args":[]}}}"#,
+        )
+        .unwrap();
+
+        let entry = json!({ "command": "/bin/rgctl-mcp", "args": ["serve", "--stdio"] });
+        write_json_mcp(&cfg, "mcpServers", &entry).unwrap();
+
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert!(written["mcpServers"]["other"].is_object());
+        assert_eq!(written["mcpServers"]["rgctl"]["command"], "/bin/rgctl-mcp");
+
+        // Malformed JSONC must fail cleanly without wiping existing contents.
+        let jsonc = "// comment\n{ \"mcpServers\": { \"keep\": {} } }";
+        std::fs::write(&cfg, jsonc).unwrap();
+        assert!(write_json_mcp(&cfg, "mcpServers", &entry).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), jsonc);
+    }
+
+    #[test]
+    fn write_codex_upserts_toml_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("config.toml");
+        std::fs::write(&cfg, "model = \"o3\"\n").unwrap();
+        let entry = json!({ "command": "/bin/rgctl-mcp", "args": ["serve", "--stdio"] });
+        write_codex(&cfg, &entry).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("model = \"o3\""));
+        assert!(text.contains("[mcp_servers.rgctl]"));
+        assert!(text.contains("/bin/rgctl-mcp"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_launcher_preserves_stable_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let versioned = tmp.path().join("versions/0.1.0/rgctl-mcp");
+        let stable = tmp.path().join("bin/rgctl-mcp");
+        std::fs::create_dir_all(versioned.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(stable.parent().unwrap()).unwrap();
+        std::fs::write(&versioned, "bin").unwrap();
+        std::os::unix::fs::symlink(&versioned, &stable).unwrap();
+
+        let chosen = resolve_launcher_path(versioned.clone(), stable.clone());
+        assert_eq!(chosen, stable);
     }
 }

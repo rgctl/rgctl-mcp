@@ -1,23 +1,23 @@
 #!/usr/bin/env node
 'use strict';
 
-const { resolveBinary } = require('../lib/resolve');
+const { resolveBinary, localDevBinary, optionalPlatformBinary } = require('../lib/resolve');
 const { run } = require('../lib/exec');
 
 async function main() {
   const args = process.argv.slice(2);
 
-  // `update` is handled by the wrapper: download/copy a binary into the managed
-  // install and atomically swap the stable launcher.
+  // `update` is handled by the wrapper: copy from the bundled platform package
+  // (or download a verified release archive) and atomically swap the stable launcher.
   if (args[0] === 'update') {
-    const { localDevBinary } = require('../lib/resolve');
     const dev = localDevBinary();
     if (dev) {
       process.stderr.write(`rgctl-mcp: using local build ${dev}\n`);
       return;
     }
     const { installBinary } = require('../lib/install');
-    const binary = await installBinary();
+    const sourceBinary = optionalPlatformBinary() || undefined;
+    const binary = await installBinary({ sourceBinary });
     process.stderr.write(`rgctl-mcp: installed ${binary}\n`);
     return;
   }

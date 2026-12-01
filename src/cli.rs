@@ -65,6 +65,9 @@ pub struct ServeArgs {
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct InitArgs {
+    /// Stable registry name for the repository (default: slugified directory basename).
+    #[arg(long)]
+    pub name: Option<String>,
     /// Comma-separated clients: claude,cursor,codex,vscode.
     #[arg(long)]
     pub client: Option<String>,
@@ -77,7 +80,7 @@ pub struct InitArgs {
     /// Show what would change without writing anything.
     #[arg(long)]
     pub dry_run: bool,
-    /// Accept defaults without prompting.
+    /// Non-interactive mode (default; accepted for script compatibility).
     #[arg(long, short = 'y')]
     pub yes: bool,
 }

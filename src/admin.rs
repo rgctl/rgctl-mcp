@@ -1,12 +1,12 @@
 //! `add`, `list`, `remove`, `doctor`, `status`, `index`, and `where`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::cli::{AddArgs, Cli, DoctorArgs, IndexCliArgs, ListArgs, RemoveArgs, StatusCliArgs};
-use crate::config::{Config, expand_tilde};
+use crate::config::{Config, effective_config_path, expand_tilde, home_dir, slugify};
 use crate::envelope::Envelope;
 use crate::error::ToolError;
 use crate::registry::{Registry, canonical_or_self};
@@ -23,7 +23,8 @@ pub fn add(cli: &Cli, args: AddArgs) -> Result<()> {
     let name = args.name.unwrap_or_else(|| {
         path.file_name()
             .and_then(|value| value.to_str())
-            .map(slug)
+            .map(slugify)
+            .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "repo".to_string())
     });
     if let Some(existing) = config.repos.get(&name) {
@@ -47,7 +48,7 @@ pub fn add(cli: &Cli, args: AddArgs) -> Result<()> {
 
 pub fn list(cli: &Cli, args: ListArgs) -> Result<()> {
     let config = Config::load(cli.config.as_deref())?;
-    let registry = Registry::from_config(&config, None);
+    let registry = Registry::from_config(&config, cli.repo.as_deref());
     if args.json {
         let rows: Vec<_> = registry
             .repos()
@@ -58,6 +59,8 @@ pub fn list(cli: &Cli, args: ListArgs) -> Result<()> {
                     "path": repo.path.display().to_string(),
                     "aliases": repo.aliases,
                     "tags": repo.tags,
+                    "workspace": repo.workspace,
+                    "pinned": repo.pinned,
                     "indexed": repo.is_indexed(),
                     "default": registry.default_name() == Some(repo.name.as_str()),
                 })
@@ -105,6 +108,7 @@ pub fn remove(cli: &Cli, args: RemoveArgs) -> Result<()> {
 }
 
 pub async fn doctor(cli: &Cli, args: DoctorArgs) -> Result<()> {
+    let cfg_path = effective_config_path(cli.config.as_deref());
     let config = Config::load(cli.config.as_deref())?;
     let runner = Runner::discover(&config, cli.rgctl_binary.as_deref()).await?;
     let registry = Registry::from_config(&config, cli.repo.as_deref());
@@ -133,21 +137,34 @@ pub async fn doctor(cli: &Cli, args: DoctorArgs) -> Result<()> {
         let current = status
             .as_ref()
             .and_then(|value| value.get("index_current"))
-            .and_then(serde_json::Value::as_bool);
+            .and_then(Value::as_bool);
         let dirty = status
             .as_ref()
             .and_then(|value| value.get("dirty_files"))
-            .and_then(serde_json::Value::as_u64);
+            .and_then(Value::as_u64);
         repos.push(json!({
             "name": repo.name,
             "path": repo.path.display().to_string(),
+            "workspace": repo.workspace,
             "indexed": indexed,
             "index_current": current,
             "dirty_files": dirty,
         }));
     }
 
-    let clients = detected_clients();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let client_wiring = inspect_client_wiring(&cwd);
+    let detected: Vec<String> = client_wiring
+        .iter()
+        .filter(|entry| entry.detected)
+        .map(|entry| entry.name.to_string())
+        .collect();
+    let wired: Vec<String> = client_wiring
+        .iter()
+        .filter(|entry| entry.wired)
+        .map(|entry| format!("{} ({})", entry.name, entry.config_path.display()))
+        .collect();
+
     let report = json!({
         "rgctl": {
             "path": runner.binary().display().to_string(),
@@ -157,10 +174,16 @@ pub async fn doctor(cli: &Cli, args: DoctorArgs) -> Result<()> {
             "binary": exe.display().to_string(),
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "config": crate::config::config_path().display().to_string(),
+        "config": cfg_path.display().to_string(),
         "transport": config.server.transport,
         "repos": repos,
-        "clients": clients,
+        "clients": detected,
+        "client_wiring": client_wiring.iter().map(|entry| json!({
+            "client": entry.name,
+            "detected": entry.detected,
+            "wired": entry.wired,
+            "config_path": entry.config_path.display().to_string(),
+        })).collect::<Vec<_>>(),
         "warnings": registry.warnings,
     });
 
@@ -179,14 +202,22 @@ pub async fn doctor(cli: &Cli, args: DoctorArgs) -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         exe.display()
     );
-    println!("config      {}", crate::config::config_path().display());
+    println!("config      {}", cfg_path.display());
     println!("transport   {}", config.server.transport);
     println!(
         "clients     {}",
-        if clients.is_empty() {
+        if detected.is_empty() {
             "none detected".to_string()
         } else {
-            clients.join(", ")
+            detected.join(", ")
+        }
+    );
+    println!(
+        "wired       {}",
+        if wired.is_empty() {
+            "none (run `rgctl-mcp init`)".to_string()
+        } else {
+            wired.join(", ")
         }
     );
     println!();
@@ -219,6 +250,7 @@ pub async fn doctor(cli: &Cli, args: DoctorArgs) -> Result<()> {
 }
 
 pub async fn where_is(cli: &Cli) -> Result<()> {
+    let cfg_path = effective_config_path(cli.config.as_deref());
     let config = Config::load(cli.config.as_deref())?;
     let runner = Runner::discover(&config, cli.rgctl_binary.as_deref()).await?;
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rgctl-mcp"));
@@ -228,7 +260,7 @@ pub async fn where_is(cli: &Cli) -> Result<()> {
         runner.binary().display(),
         runner.version()
     );
-    println!("config     {}", crate::config::config_path().display());
+    println!("config     {}", cfg_path.display());
     println!("state      {}", crate::config::state_dir().display());
     Ok(())
 }
@@ -246,6 +278,7 @@ pub async fn status(cli: &Cli, args: StatusCliArgs) -> Result<()> {
             repo: args.repo,
             refresh: Some(true),
         },
+        None,
     )
     .await
     .map_err(tool_error_to_anyhow)?;
@@ -265,7 +298,8 @@ pub async fn index(cli: &Cli, args: IndexCliArgs) -> Result<()> {
     )
     .await?;
     let mode = parse_mode(&args.mode)?;
-    let envelope = tools::index::run(
+    let detached = !args.wait;
+    let envelope = tools::index::run_with_detach(
         &state,
         tools::index::IndexArgs {
             repo: args.repo.clone(),
@@ -274,6 +308,7 @@ pub async fn index(cli: &Cli, args: IndexCliArgs) -> Result<()> {
             exclude: Some(args.exclude.clone()),
             workspace: args.workspace.clone(),
         },
+        detached,
     )
     .await
     .map_err(tool_error_to_anyhow)?;
@@ -282,7 +317,7 @@ pub async fn index(cli: &Cli, args: IndexCliArgs) -> Result<()> {
         .0
         .data
         .get("job_id")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
     if !args.wait {
@@ -300,6 +335,14 @@ pub async fn index(cli: &Cli, args: IndexCliArgs) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("job {job_id} disappeared"))?;
         if record.status != "running" {
             println!("{}", serde_json::to_string_pretty(&record)?);
+            if record.status != "succeeded" {
+                bail!(
+                    "index job {} ended with status '{}': {}",
+                    job_id,
+                    record.status,
+                    record.error.as_deref().unwrap_or("see job log")
+                );
+            }
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -327,11 +370,7 @@ fn print_envelope_summary(envelope: &Envelope) {
         envelope.rgctl.version, envelope.rgctl.command, envelope.rgctl.schema_version
     );
     if let Some(index) = &envelope.index {
-        let missing = envelope
-            .data
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            == Some("missing");
+        let missing = envelope.data.get("status").and_then(Value::as_str) == Some("missing");
         println!(
             "index: {} (checked {}, dirty {})",
             if missing {
@@ -355,37 +394,74 @@ fn print_envelope_summary(envelope: &Envelope) {
 }
 
 fn tool_error_to_anyhow(error: ToolError) -> anyhow::Error {
-    anyhow::anyhow!("{}: {}", error.code, error.message)
+    anyhow::anyhow!("{}: {}", error.code(), error.message())
 }
 
-fn detected_clients() -> Vec<String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let mut clients = Vec::new();
-    if home.join(".cursor").is_dir() {
-        clients.push("cursor".to_string());
-    }
-    if home.join(".codex").is_dir() {
-        clients.push("codex".to_string());
-    }
-    if home.join(".claude").is_dir() {
-        clients.push("claude".to_string());
-    }
-    clients
+struct ClientWiring {
+    name: &'static str,
+    detected: bool,
+    wired: bool,
+    config_path: PathBuf,
 }
 
-fn slug(input: &str) -> String {
-    input
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string()
+fn inspect_client_wiring(cwd: &Path) -> Vec<ClientWiring> {
+    let home = home_dir();
+    let claude_path = cwd.join(".mcp.json");
+    let vscode_path = cwd.join(".vscode").join("mcp.json");
+    let cursor_path = home.join(".cursor").join("mcp.json");
+    let codex_path = home.join(".codex").join("config.toml");
+
+    vec![
+        ClientWiring {
+            name: "claude",
+            detected: home.join(".claude").is_dir()
+                || cwd.join(".claude").is_dir()
+                || claude_path.is_file(),
+            wired: json_has_rgctl_server(&claude_path, "mcpServers"),
+            config_path: claude_path,
+        },
+        ClientWiring {
+            name: "vscode",
+            detected: cwd.join(".vscode").is_dir() || vscode_path.is_file(),
+            wired: json_has_rgctl_server(&vscode_path, "servers"),
+            config_path: vscode_path,
+        },
+        ClientWiring {
+            name: "cursor",
+            detected: home.join(".cursor").is_dir(),
+            wired: json_has_rgctl_server(&cursor_path, "mcpServers"),
+            config_path: cursor_path,
+        },
+        ClientWiring {
+            name: "codex",
+            detected: home.join(".codex").is_dir(),
+            wired: toml_has_rgctl_server(&codex_path),
+            config_path: codex_path,
+        },
+    ]
+}
+
+fn json_has_rgctl_server(path: &Path, servers_key: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    value
+        .get(servers_key)
+        .and_then(Value::as_object)
+        .is_some_and(|servers| servers.contains_key("rgctl"))
+}
+
+fn toml_has_rgctl_server(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+        return false;
+    };
+    doc.get("mcp_servers")
+        .and_then(|item| item.as_table())
+        .is_some_and(|table| table.contains_key("rgctl"))
 }
